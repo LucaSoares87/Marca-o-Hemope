@@ -1,0 +1,212 @@
+# docker-compose.yml - Solução robusta completa para HEMOPE
+
+services:
+  # SQL Server principal
+  sqlserver:
+    build:
+      context: .
+      dockerfile: Dockerfile.sqlserver
+      args:
+        - BUILDKIT_INLINE_CACHE=1
+    image: hemope/sqlserver:latest
+    container_name: hemope-sqlserver
+    hostname: sqlserver
+    restart: unless-stopped
+    
+    # Configurações de rede
+    ports:
+      - "1433:1433"
+    networks:
+      - hemope-network
+    
+    # Variáveis de ambiente
+    env_file:
+      - .env
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_SA_PASSWORD: ${SQLSERVER_PASSWORD}
+      MSSQL_PID: "Developer"
+      MSSQL_LCID: "1033"
+      MSSQL_COLLATION: "SQL_Latin1_General_CP1_CI_AS"
+      MSSQL_AGENT_ENABLED: "true"
+      MSSQL_ENABLE_HADR: "0"
+    
+    # Volumes
+    volumes:
+      - sqlserver_data:/var/opt/mssql/data
+      - sqlserver_logs:/var/opt/mssql/log
+      - sqlserver_backup:/var/opt/mssql/backup
+      - ./init-db.sql:/init-db.sql:ro
+      - ./scripts/sql:/docker-entrypoint-initdb.d:ro
+      - sqlserver_app_logs:/var/log
+    
+    # Configurações de recurso
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+          cpus: '1.0'
+        reservations:
+          memory: 1G
+          cpus: '0.5'
+    
+    # Healthcheck robusto
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/mssql-tools/bin/sqlcmd -S localhost -U sa -P '${SQLSERVER_PASSWORD}' -Q 'SELECT 1' -b -o /dev/null"]
+      interval: 30s
+      timeout: 15s
+      retries: 10
+      start_period: 300s
+    
+    # Configurações de logging
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "100m"
+        max-file: "3"
+
+  # Monitoramento do SQL Server
+  sqlserver-monitor:
+    image: hemope/sqlserver:latest
+    container_name: hemope-sqlserver-monitor
+    depends_on:
+      sqlserver:
+        condition: service_healthy
+    environment:
+      SQLSERVER_PASSWORD: ${SQLSERVER_PASSWORD}
+    volumes:
+      - ./scripts/monitor:/scripts:ro
+      - sqlserver_app_logs:/var/log:ro
+    command: >
+      bash -c "
+      echo '🔍 Iniciando monitoramento do SQL Server...'
+      while true; do
+        if ! /opt/mssql-tools/bin/sqlcmd -S sqlserver -U sa -P '${SQLSERVER_PASSWORD}' -Q 'SELECT 1' > /dev/null 2>&1; then
+          echo '⚠️  [$(date)] SQL Server não está respondendo!'
+        else
+          echo '✅ [$(date)] SQL Server está funcionando normalmente'
+        fi
+        sleep 60
+      done
+      "
+    networks:
+      - hemope-network
+    restart: unless-stopped
+    profiles:
+      - monitoring
+
+  # API Principal
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: development
+    image: hemope/api:latest
+    container_name: hemope-api
+    hostname: api
+    
+    # Configurações de rede
+    ports:
+      - "8000:8000"
+    networks:
+      - hemope-network
+    
+    # Dependências
+    depends_on:
+      sqlserver:
+        condition: service_healthy
+    
+    # Variáveis de ambiente
+    env_file:
+      - .env
+    environment:
+      PYTHONPATH: /app
+      PYTHONUNBUFFERED: "1"
+      DEBUG: "true"
+    
+    # Volumes
+    volumes:
+      - .:/app
+      - /app/__pycache__
+      - api_logs:/app/logs
+    
+    # Comando de desenvolvimento
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--reload", "--log-level", "info"]
+    
+    # Healthcheck para API
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    
+    restart: unless-stopped
+    
+    # Configurações de logging
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "50m"
+        max-file: "3"
+
+  # Redis Cache (opcional)
+  redis:
+    image: redis:7-alpine
+    container_name: hemope-redis
+    hostname: redis
+    ports:
+      - "6379:6379"
+    networks:
+      - hemope-network
+    volumes:
+      - redis_data:/data
+    command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    restart: unless-stopped
+    profiles:
+      - cache
+
+# Volumes nomeados
+volumes:
+  sqlserver_data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ./data/sqlserver/data
+  
+  sqlserver_logs:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ./data/sqlserver/logs
+  
+  sqlserver_backup:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ./data/sqlserver/backup
+  
+  sqlserver_app_logs:
+    driver: local
+  
+  api_logs:
+    driver: local
+  
+  redis_data:
+    driver: local
+
+# Redes
+networks:
+  hemope-network:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.20.0.0/16

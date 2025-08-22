@@ -1,0 +1,94 @@
+# Dockerfile.sqlserver - Versão robusta e otimizada
+FROM mcr.microsoft.com/mssql/server:2019-latest
+
+# Metadados
+LABEL maintainer="HEMOPE Development Team"
+LABEL description="SQL Server 2019 customizado para sistema HEMOPE"
+LABEL version="1.0"
+
+# Executar como root para instalação
+USER root
+
+# Instalar dependências e ferramentas necessárias
+RUN apt-get clean && \
+    rm -rf /var/lib/apt/lists/* && \
+    apt-get update && \
+    apt-get install -y --no-install-recommends \
+        curl \
+        wget \
+        gnupg2 \
+        software-properties-common \
+        apt-transport-https \
+        ca-certificates \
+        dnsutils \
+        netcat \
+        telnet \
+        procps \
+        vim-tiny && \
+    # Adicionar repositório Microsoft com método mais seguro
+    curl -fsSL https://packages.microsoft.com/keys/microsoft.asc | \
+        gpg --dearmor -o /usr/share/keyrings/microsoft-prod.gpg && \
+    echo "deb [arch=amd64,armhf,arm64 signed-by=/usr/share/keyrings/microsoft-prod.gpg] \
+        https://packages.microsoft.com/ubuntu/20.04/prod focal main" > \
+        /etc/apt/sources.list.d/mssql-release.list && \
+    # Atualizar e instalar ferramentas SQL Server
+    apt-get update && \
+    ACCEPT_EULA=Y apt-get install -y --no-install-recommends \
+        mssql-tools \
+        unixodbc-dev && \
+    # Configurar PATH para todos os usuários
+    echo 'export PATH="$PATH:/opt/mssql-tools/bin"' >> /etc/bash.bashrc && \
+    echo 'export PATH="$PATH:/opt/mssql-tools/bin"' >> /etc/profile && \
+    # Criar diretórios necessários
+    mkdir -p /var/log /docker-entrypoint-initdb.d && \
+    # Configurar permissões
+    chown -R mssql:root /var/log && \
+    chmod -R 755 /var/log && \
+    # Limpeza final
+    apt-get autoremove -y && \
+    apt-get clean && \
+    rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/* /var/cache/apt/*
+
+# Copiar script de inicialização
+COPY init-sqlserver-robust.sh /usr/local/bin/init-sqlserver.sh
+RUN chmod +x /usr/local/bin/init-sqlserver.sh && \
+    chown mssql:root /usr/local/bin/init-sqlserver.sh
+
+# Criar arquivo de configuração customizado
+RUN cat > /var/opt/mssql/mssql.conf << 'EOF'
+[sqlagent]
+enabled = true
+
+[telemetry]
+customerfeedback = false
+
+[memory]
+memorylimitmb = 2048
+
+[network]
+tcpport = 1433
+ipaddress = 0.0.0.0
+
+[traceflag]
+traceflag0 = 1204
+traceflag1 = 1222
+EOF
+
+# Voltar para usuário mssql
+USER mssql
+
+# Definir variáveis de ambiente
+ENV PATH="$PATH:/opt/mssql-tools/bin"
+ENV MSSQL_AGENT_ENABLED=true
+ENV MSSQL_ENABLE_HADR=0
+
+# Expor porta
+EXPOSE 1433
+
+# Healthcheck interno
+HEALTHCHECK --interval=30s --timeout=15s --start-period=180s --retries=5 \
+    CMD /opt/mssql-tools/bin/sqlcmd -S localhost -U sa -P "$MSSQL_SA_PASSWORD" \
+        -Q "SELECT 1" -b -o /dev/null || exit 1
+
+# Comando padrão
+CMD ["/usr/local/bin/init-sqlserver.sh"]
